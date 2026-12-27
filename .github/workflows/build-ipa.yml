@@ -1,0 +1,203 @@
+name: Build Ghostgram IPA (unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: 'Build number (leave empty to auto-generate from run number)'
+        required: false
+        default: ''
+      include_vpn:
+        description: 'Build optional Xray-core (VLESS VPN) framework'
+        type: boolean
+        required: false
+        default: false
+      publish_release:
+        description: 'Also publish Ghostgram.ipa to GitHub Releases'
+        type: boolean
+        required: false
+        default: true
+      macos_runner:
+        description: 'GitHub Actions macOS runner label (needs Xcode 27 / iOS 27 SDK)'
+        required: true
+        default: 'xcode-27'
+
+concurrency:
+  group: ghostgram-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-ipa:
+    runs-on: ${{ inputs.macos_runner }}
+    permissions:
+      contents: write
+    timeout-minutes: 240
+
+    steps:
+      - name: Verify required Telegram API secrets
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          if [ -z "$TG_API_ID" ] || [ -z "$TG_API_HASH" ]; then
+            echo "::error::Missing TG_API_ID or TG_API_HASH secret. Create them at https://my.telegram.org and add under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          echo "Telegram API secrets are present."
+
+      - name: Checkout Ghostgram (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+          fetch-depth: 1
+
+      - name: Select Xcode from versions.json and free disk space
+        run: |
+          XCODE_VER=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
+          TARGET_XCODE="/Applications/Xcode_${XCODE_VER}.app"
+          if [ ! -d "$TARGET_XCODE" ]; then
+            TARGET_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
+          fi
+          REAL_XCODE=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$TARGET_XCODE")
+          echo "Selecting canonical Xcode: $REAL_XCODE (versions.json: $XCODE_VER)"
+          sudo xcode-select -s "$REAL_XCODE/Contents/Developer"
+
+          for app in /Applications/Xcode*.app; do
+            [ -e "$app" ] || continue
+            [ -L "$app" ] && continue
+            if [ "$app" != "$REAL_XCODE" ]; then
+              echo "Freeing disk: removing unused $app"
+              sudo rm -rf "$app" || true
+            fi
+          done
+          sudo rm -rf /Users/runner/Library/Android /usr/local/share/android-sdk || true
+
+          df -h
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Import fake codesigning certificates and renew profiles
+        run: |
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          python3 - <<'PY'
+          import datetime, glob, os, plistlib, subprocess, tempfile
+
+          identity = "Apple Distribution: Telegram FZ-LLC (C67CF9S4VU)"
+          for path in sorted(glob.glob("build-system/fake-codesigning/profiles/*.mobileprovision")):
+              raw_xml = subprocess.check_output(["security", "cms", "-D", "-i", path])
+              xml_start = raw_xml.find(b"<?xml")
+              if xml_start > 0:
+                  raw_xml = raw_xml[xml_start:]
+              plist = plistlib.loads(raw_xml)
+              plist["ExpirationDate"] = datetime.datetime(2030, 10, 29, 0, 0, 0)
+              plist.pop("DER-Encoded-Profile", None)
+              with tempfile.NamedTemporaryFile(suffix=".plist", delete=False) as tf:
+                  plistlib.dump(plist, tf)
+                  tmp_path = tf.name
+              try:
+                  subprocess.check_call([
+                      "security", "cms", "-S",
+                      "-k", "temp.keychain",
+                      "-N", identity,
+                      "-i", tmp_path,
+                      "-o", path,
+                  ])
+              finally:
+                  os.unlink(tmp_path)
+              verify_xml = subprocess.check_output(["security", "cms", "-D", "-i", path])
+              verify_plist = plistlib.loads(verify_xml[verify_xml.find(b"<?xml"):])
+              print(f"Renewed {os.path.basename(path)} -> {verify_plist['ExpirationDate']}")
+          PY
+
+      - name: Write Ghostgram build configuration
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          cfg = {
+              "bundle_id": "ph.telegra.Telegraph",
+              "api_id": os.environ["TG_API_ID"].strip(),
+              "api_hash": os.environ["TG_API_HASH"].strip(),
+              "team_id": "C67CF9S4VU",
+              "app_center_id": "0",
+              "is_internal_build": "false",
+              "is_appstore_build": "false",
+              "appstore_id": "0",
+              "app_specific_url_scheme": "tg",
+              "premium_iap_product_id": "",
+              "enable_siri": False,
+              "enable_icloud": False,
+          }
+          with open("build-system/ghostgram-configuration.json", "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2)
+          print("Wrote build-system/ghostgram-configuration.json")
+          PY
+
+      - name: Resolve build number
+        env:
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          if [ -n "$INPUT_BUILD_NUMBER" ]; then
+            BUILD_NUM="$INPUT_BUILD_NUMBER"
+          else
+            BUILD_NUM="$((10000 + GITHUB_RUN_NUMBER))"
+          fi
+          echo "BUILD_NUMBER=$BUILD_NUM" >> "$GITHUB_ENV"
+          echo "Build number: $BUILD_NUM"
+
+      - name: Set up Go for optional VLESS Xray-core
+        if: ${{ inputs.include_vpn }}
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: Ghostgram/Features/Vless/Core/go/go.mod
+
+      - name: Build optional GGXrayCore.framework
+        if: ${{ inputs.include_vpn }}
+        run: |
+          chmod +x Ghostgram/Features/Vless/Core/build-core.sh
+          Ghostgram/Features/Vless/Core/build-core.sh
+
+      - name: Apply Ghostgram submodule patches
+        run: |
+          chmod +x build-system/GGBuild.sh build-system/GGXcodeConfig.sh
+          GG_PATCHES_ONLY=1 build-system/GGBuild.sh
+
+      - name: Build unsigned release_arm64 IPA
+        run: |
+          mkdir -p build-output/ipa
+          python3 -u build-system/Make/Make.py \
+            --overrideXcodeVersion \
+            build \
+            --configurationPath build-system/ghostgram-configuration.json \
+            --codesigningInformationPath build-system/fake-codesigning \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER" \
+            --outputBuildArtifactsPath build-output/ipa
+
+          if [ -f build-output/ipa/Telegram.ipa ]; then
+            mv -f build-output/ipa/Telegram.ipa build-output/ipa/Ghostgram.ipa
+          fi
+          test -s build-output/ipa/Ghostgram.ipa
+          shasum -a 256 build-output/ipa/Ghostgram.ipa
+          ls -lh build-output/ipa/
+
+      - name: Upload Ghostgram.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghostgram-build-${{ env.BUILD_NUMBER }}
+          path: build-output/ipa/Ghostgram.ipa
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${BUILD_NUMBER}"
+          gh release create "$TAG" build-output/ipa/Ghostgram.ipa \
+            --title "Ghostgram (build ${BUILD_NUMBER})" \
+            --notes "Unsigned release_arm64 build of clean upstream ichmagmaus111/ghostgram (build ${BUILD_NUMBER}). Sign with your own certificate (AltStore, SideStore, GBox, ESign, Feather, Sideloadly)." \
+            || gh release upload "$TAG" build-output/ipa/Ghostgram.ipa --clobber
